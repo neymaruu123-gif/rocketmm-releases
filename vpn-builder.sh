@@ -207,7 +207,11 @@ EOF
 
 manifest_key() {
   local k
-  k="$(curl -fsS --max-time 15 "$BACKEND_URL/api/v1/servers/signing-key" 2>/dev/null | sed -n 's/.*"publicKey":"\([^"]*\)".*/\1/p' || true)"
+  local j
+  j="$(curl -fsS --max-time 15 "$BACKEND_URL/api/v1/servers/signing-key" 2>/dev/null || true)"
+  # while the panel changes keys it lists several ("publicKeys"); the app must trust all of them
+  k="$(printf '%s' "$j" | sed -n 's/.*"publicKeys":\[\([^]]*\)\].*/\1/p' | tr -d '" ')"
+  [ -n "$k" ] || k="$(printf '%s' "$j" | sed -n 's/.*"publicKey":"\([^"]*\)".*/\1/p')"
   if [ -z "$k" ] && [ "$BACKEND_URL" = "$DEFAULT_BACKEND" ]; then k="$DEFAULT_KEY"; fi
   if [ -z "$k" ]; then
     warn "Could not read the server-list signing key from $BACKEND_URL (update the backend, or paste it:"
@@ -228,16 +232,18 @@ build_apk() {
   [ -n "${VERSION:-}" ] && VERSION_NAME="$VERSION"
   save_conf
   local code=$((1000 + BUILD_NO))
-  UPDATE_URL=""
+  UPDATE_URL=""; MIRROR_URLS=""
   if [ "${PUBLISH:-n}" = "y" ] || [ "${PUBLISH:-n}" = "Y" ]; then
     GH_USER="$(gh api user -q .login)"
     UPDATE_URL="https://raw.githubusercontent.com/$GH_USER/$RELEASE_REPO/main/latest.json"
+    # signed free server list kept in the release repo by its mirror workflow; the app reads it when the panel is down
+    MIRROR_URLS="https://raw.githubusercontent.com/$GH_USER/$RELEASE_REPO/main/servers-free.json,https://cdn.jsdelivr.net/gh/$GH_USER/$RELEASE_REPO@main/servers-free.json"
   fi
   apply_brand
   (cd "$SRC/android" && ./gradlew --no-daemon --console=plain :app:assembleRelease \
       -PappId="$APP_ID" -PappName="$APP_NAME" -PbrandLogo="$BRAND_LOGO" -PuiStyle="${UI_STYLE:-neon}" \
       -PbackendUrl="$BACKEND_URL" -PmanifestPublicKey="$MANIFEST_KEY" -PvipContactUrl="$VIP_URL" \
-      -PupdateUrl="$UPDATE_URL" -PversionNameOverride="$VERSION_NAME" -PversionCodeOverride="$code")
+      -PupdateUrl="$UPDATE_URL" -PmirrorUrls="$MIRROR_URLS" -PversionNameOverride="$VERSION_NAME" -PversionCodeOverride="$code")
   rm -f "$SRC/android/keystore.properties"
   APK_NAME="$(printf '%s' "$APP_NAME" | tr -cd 'A-Za-z0-9')-$VERSION_NAME-$code.apk"
   APK="$BRAND_DIR/out/$APK_NAME"
@@ -248,6 +254,25 @@ build_apk() {
 }
 
 # ----------------------------------------------------------------------------- 6. publish
+# git push of the release repo: HTTPS first, then SSH over port 443 (no HTTP request time limit, works on most
+# networks). The SSH key is this builder's own (~/.ssh/vpnbuilder_ed25519), added to GitHub once with gh.
+push_release_repo() {
+  local dir=$1 key="$HOME/.ssh/vpnbuilder_ed25519" ssh_url="${SSH_PUSH_URL:-ssh://git@ssh.github.com:443/$GH_USER/$RELEASE_REPO.git}"
+  (cd "$dir" && git push -f -u origin main) && return 0
+  warn "HTTPS push failed — trying SSH (port 443)"
+  if [ -z "${SSH_PUSH_URL:-}" ]; then
+    if [ ! -f "$key" ]; then mkdir -p "$HOME/.ssh" && ssh-keygen -q -t ed25519 -N "" -C "vpn-builder" -f "$key" || return 1; fi
+    if ! gh ssh-key list 2>/dev/null | grep -q "$(cut -d' ' -f2 "$key.pub")"; then
+      gh ssh-key add "$key.pub" --title "vpn-builder $(hostname -s 2>/dev/null || echo mac)" >/dev/null 2>&1 \
+        || { warn "GitHub needs one more permission to add the SSH key (a browser code appears once)"; \
+             gh auth refresh -h github.com -s admin:public_key && gh ssh-key add "$key.pub" --title "vpn-builder" >/dev/null; } || return 1
+    fi
+  fi
+  (cd "$dir" && GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ConnectTimeout=20" \
+    git push -f "$ssh_url" main:main) && return 0
+  return 1
+}
+
 publish() {
   step "6/6  Publish"
   if [ "${PUBLISH:-n}" != "y" ] && [ "${PUBLISH:-n}" != "Y" ]; then ok "Skipped (send the APK file yourself)"; return; fi
@@ -260,6 +285,8 @@ publish() {
   else
     rm -rf "$dir"; gh repo clone "$GH_USER/$RELEASE_REPO" "$dir" -- -q 2>/dev/null || { mkdir -p "$dir"; git -C "$dir" init -q -b main; git -C "$dir" remote add origin "https://github.com/$GH_USER/$RELEASE_REPO.git"; }
   fi
+  # the server-list mirror (workflow + its copy) lives in the same repo: carry it over from GitHub
+  for keep in .github servers-free.json; do (cd "$dir" && git checkout -q origin/main -- "$keep" 2>/dev/null) || true; done
   # keep only the newest version: a fresh one-commit history, so old APKs don't pile up in the repo
   (cd "$dir" && { git branch -D publish-new >/dev/null 2>&1; true; } && git checkout -q --orphan publish-new && git rm -rqf --cached . >/dev/null 2>&1; rm -f ./*.apk .DS_Store) || true
   cp "$APK" "$dir/"
@@ -275,7 +302,32 @@ publish() {
 }
 EOF
   (cd "$dir" && git add -A && git -c user.name="$GH_USER" -c user.email="$GH_USER@users.noreply.github.com" commit -q -m "$APP_NAME $VERSION_NAME ($CODE)" \
-    && git branch -q -M main && git push -f -u origin main) || die "Publishing to GitHub failed (see the git message above). Fix it, then: PUBLISH_ONLY=1 bash $0 \"$SLUG\""
+    && git branch -q -M main) || die "Could not prepare the release files in $dir"
+  if ! push_release_repo "$dir"; then
+    # A 36 MB git push can time out behind some VPNs / slow uploads (HTTP 408). Put the APK on a GitHub Release
+    # instead (separate upload service) and push only the small latest.json.
+    warn "Pushing the APK with git failed — uploading it as a GitHub Release file instead"
+    local tag="v$VERSION_NAME-$CODE" try
+    for try in 1 2 3; do
+      if gh release view "$tag" -R "$GH_USER/$RELEASE_REPO" >/dev/null 2>&1; then
+        gh release upload "$tag" "$APK" --clobber -R "$GH_USER/$RELEASE_REPO" && break
+      else
+        gh release create "$tag" "$APK" -R "$GH_USER/$RELEASE_REPO" --title "$APP_NAME $VERSION_NAME ($CODE)" --notes "" && break
+      fi
+      warn "Release upload attempt $try failed"; [ "$try" = 3 ] && die "Uploading the APK failed 3 times. Check the internet (try another VPN server), then: PUBLISH_ONLY=1 bash $0 \"$SLUG\""
+      sleep 5
+    done
+    url="https://github.com/$GH_USER/$RELEASE_REPO/releases/download/$tag/$APK_NAME"
+    (cd "$dir" && git rm -q --cached "$APK_NAME" && rm -f "$APK_NAME" \
+      && sed -i.bak "s#\"apkUrl\": \"[^\"]*\"#\"apkUrl\": \"$url\"#" latest.json && rm -f latest.json.bak \
+      && git add -A && git -c user.name="$GH_USER" -c user.email="$GH_USER@users.noreply.github.com" commit -q --amend -m "$APP_NAME $VERSION_NAME ($CODE)") \
+      || die "Could not prepare latest.json"
+    push_release_repo "$dir" || die "Publishing latest.json failed. Check the internet, then: PUBLISH_ONLY=1 bash $0 \"$SLUG\""
+    # keep only the newest release file, like the repo itself
+    gh release list -R "$GH_USER/$RELEASE_REPO" --limit 50 --json tagName -q '.[].tagName' 2>/dev/null | while read -r old; do
+      [ "$old" = "$tag" ] || gh release delete "$old" -R "$GH_USER/$RELEASE_REPO" --yes --cleanup-tag >/dev/null 2>&1 || true
+    done
+  fi
   (cd "$dir" && git reflog expire --expire=now --all && git gc -q --prune=now) >/dev/null 2>&1 || true
   # check that GitHub really has the new version (what the apps will read)
   local live
