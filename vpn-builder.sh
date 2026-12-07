@@ -263,16 +263,20 @@ push_release_repo() {
   local dir=$1 key="$HOME/.ssh/vpnbuilder_ed25519" ssh_url="${SSH_PUSH_URL:-ssh://git@ssh.github.com:443/$GH_USER/$RELEASE_REPO.git}"
   (cd "$dir" && git push -f -u origin main) && return 0
   warn "HTTPS push failed — trying SSH (port 443)"
+  local sshcmd="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ConnectTimeout=20"
+  # a key added on an earlier run: just use it (no GitHub permission prompt)
+  if [ -z "${SSH_PUSH_URL:-}" ] && [ -f "$key" ] && \
+     (cd "$dir" && GIT_SSH_COMMAND="$sshcmd" git push -f "$ssh_url" main:main); then return 0; fi
   if [ -z "${SSH_PUSH_URL:-}" ]; then
     if [ ! -f "$key" ]; then mkdir -p "$HOME/.ssh" && ssh-keygen -q -t ed25519 -N "" -C "vpn-builder" -f "$key" || return 1; fi
     if ! gh ssh-key list 2>/dev/null | grep -q "$(cut -d' ' -f2 "$key.pub")"; then
-      gh ssh-key add "$key.pub" --title "vpn-builder $(hostname -s 2>/dev/null || echo mac)" >/dev/null 2>&1 \
+      local out; out=$(gh ssh-key add "$key.pub" --title "vpn-builder $(hostname -s 2>/dev/null || echo mac)" 2>&1) \
+        || printf '%s' "$out" | grep -qi "already" \
         || { warn "GitHub needs one more permission to add the SSH key (a browser code appears once)"; \
              gh auth refresh -h github.com -s admin:public_key && gh ssh-key add "$key.pub" --title "vpn-builder" >/dev/null; } || return 1
     fi
   fi
-  (cd "$dir" && GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ConnectTimeout=20" \
-    git push -f "$ssh_url" main:main) && return 0
+  (cd "$dir" && GIT_SSH_COMMAND="$sshcmd" git push -f "$ssh_url" main:main) && return 0
   return 1
 }
 
