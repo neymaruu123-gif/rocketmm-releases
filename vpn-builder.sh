@@ -236,18 +236,27 @@ build_apk() {
   save_conf
   local code=$((1000 + BUILD_NO))
   UPDATE_URL=""; MIRROR_URLS=""
-  if [ "${PUBLISH:-n}" = "y" ] || [ "${PUBLISH:-n}" = "Y" ]; then
+  local play=""; [ "${CHANNEL:-}" = "play" ] && play=1
+  if [ -z "$play" ] && { [ "${PUBLISH:-n}" = "y" ] || [ "${PUBLISH:-n}" = "Y" ]; }; then
     GH_USER="$(gh api user -q .login)"
     UPDATE_URL="https://raw.githubusercontent.com/$GH_USER/$RELEASE_REPO/main/latest.json"
     # signed free server list kept in the release repo by its mirror workflow; the app reads it when the panel is down
     MIRROR_URLS="https://raw.githubusercontent.com/$GH_USER/$RELEASE_REPO/main/servers-free.json,https://cdn.jsdelivr.net/gh/$GH_USER/$RELEASE_REPO@main/servers-free.json"
   fi
   apply_brand
-  (cd "$SRC/android" && ./gradlew --no-daemon --console=plain :app:assembleRelease \
-      -PappId="$APP_ID" -PappName="$APP_NAME" -PbrandLogo="$BRAND_LOGO" -PuiStyle="${UI_STYLE:-neon}" -PhomeLayout="${HOME_LAYOUT:-tunnel}" \
+  # CHANNEL=play: Google Play bundle (.aab) — no self-update, no purchase links, no VPN Share, Play servers only
+  (cd "$SRC/android" && ./gradlew --no-daemon --console=plain ":app:$([ -n "$play" ] && echo bundleRelease || echo assembleRelease)" \
+      -Pchannel="${CHANNEL:-github}" -PappId="$APP_ID" -PappName="$APP_NAME" -PbrandLogo="$BRAND_LOGO" -PuiStyle="${UI_STYLE:-neon}" -PhomeLayout="${HOME_LAYOUT:-tunnel}" \
       -PbackendUrl="$BACKEND_URL" -PmanifestPublicKey="$MANIFEST_KEY" -PvipContactUrl="$VIP_URL" \
       -PupdateUrl="$UPDATE_URL" -PmirrorUrls="$MIRROR_URLS" -PversionNameOverride="$VERSION_NAME" -PversionCodeOverride="$code")
   rm -f "$SRC/android/keystore.properties"
+  CODE="$code"
+  if [ -n "$play" ]; then
+    AAB="$BRAND_DIR/out/$(printf '%s' "$APP_NAME" | tr -cd 'A-Za-z0-9')-$VERSION_NAME-$code-play.aab"
+    cp "$SRC/android/app/build/outputs/bundle/release/app-release.aab" "$AAB"
+    ok "Google Play bundle: $AAB ($(du -h "$AAB" | cut -f1))"
+    return
+  fi
   APK_NAME="$(printf '%s' "$APP_NAME" | tr -cd 'A-Za-z0-9')-$VERSION_NAME-$code.apk"
   APK="$BRAND_DIR/out/$APK_NAME"
   cp "$SRC/android/app/build/outputs/apk/release/app-release.apk" "$APK"
@@ -362,6 +371,14 @@ main() {
   fi
   signing_key
   build_apk
+  if [ "${CHANNEL:-}" = "play" ]; then
+    echo
+    bold "Done: $APP_NAME $VERSION_NAME (build $CODE) for Google Play"
+    echo "  Bundle:       $AAB"
+    echo "  Upload it in Play Console → Testing → Closed testing → Create release (it is NOT published to GitHub)."
+    echo "  Signing key:  $KEYSTORE  (this is your upload key — keep a backup!)"
+    return
+  fi
   publish
   echo
   bold "Done: $APP_NAME $VERSION_NAME (build $CODE)"
